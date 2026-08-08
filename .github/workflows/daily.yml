@@ -6,7 +6,13 @@ on:
     - cron: '0 21 * * *'
     # 每天 11:00 北京时间 = 03:00 UTC
     - cron: '0 3 * * *'
-  workflow_dispatch:  # 支持在 Actions 页面手动运行,便于测试
+  workflow_dispatch:
+    inputs:
+      test_push:
+        description: '发送测试消息(不下雨也推送,用于验证微信是否收到)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   rain-alert:
@@ -30,4 +36,5 @@ jobs:
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
+          TEST_PUSH: ${{ inputs.test_push }}
         run: python main.py
