@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-成都下雨自动提醒(云端版)
+多城市下雨自动提醒(云端版)
 ============================================
 流程:
-  1. 和风天气 API 获取今日预报(免费)
-  2. DeepSeek 判断今天是否下雨,并生成提醒消息
+  1. 和风天气 API 获取各城市今日预报(免费)
+  2. DeepSeek 判断每个城市今天是否下雨,并生成提醒消息
   3. 下雨才推送:通过 Server酱 / PushPlus 发到微信
-  4. 不下雨则静默结束(不推送)
+  4. 不下雨的城市静默跳过
 
 部署方式:GitHub 仓库 + GitHub Actions 定时任务(每天 12:00 北京时间自动运行),
 无需本地电脑开机,无需服务器。
@@ -14,8 +14,9 @@
 配置(环境变量,由 GitHub Secrets 提供):
   QWEATHER_KEY      和风天气 API Key(必填)
   QWEATHER_HOST     和风天气 API Host(必填,如 nx33jrjumt.re.qweatherapi.com)
-  CITY_CODE         城市代码(默认 101270101 成都)
-  CITY_NAME         城市名(默认 成都)
+  CITY_LIST         城市列表(可选,默认成都+杭州+东莞+广州)
+                    格式:城市名:城市代码,多个城市用英文逗号分隔
+                    例:成都:101270101,杭州:101210101,东莞:101281601,广州:101280101
   DEEPSEEK_API_KEY  DeepSeek API Key(必填)
   DEEPSEEK_MODEL    DeepSeek 模型(默认 deepseek-v4-flash)
   PUSH_CHANNEL      推送渠道:pushplus(默认)或 serverchan
@@ -33,8 +34,7 @@ import sys
 import urllib.parse
 import urllib.request
 
-CITY_CODE = os.environ.get("CITY_CODE", "101270101")
-CITY_NAME = os.environ.get("CITY_NAME", "成都")
+DEFAULT_CITY_LIST = "成都:101270101,杭州:101210101,东莞:101281601,广州:101280101"
 
 
 def env(name, required=False):
@@ -43,6 +43,24 @@ def env(name, required=False):
         print("[错误] 缺少环境变量: " + name)
         sys.exit(1)
     return val
+
+
+def parse_cities(text):
+    """解析城市列表:'成都:101270101,杭州:101210101' -> [('成都','101270101'), ...]"""
+    cities = []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            name, code = item.rsplit(":", 1)
+            cities.append((name.strip(), code.strip()))
+        else:
+            cities.append((item, item))
+    if not cities:
+        print("[错误] 城市列表为空")
+        sys.exit(1)
+    return cities
 
 
 def http_get_json(url):
@@ -57,18 +75,19 @@ def http_get_json(url):
     return json.loads(data.decode("utf-8"))
 
 
-def fetch_weather():
-    """和风天气:取今天(3天预报第1天)的天气现象和温度"""
+def fetch_weather(city_code, city_name):
+    """和风天气:取今天(3天预报第1天)的天气现象和温度,失败返回 None"""
     key = env("QWEATHER_KEY", required=True)
     host = env("QWEATHER_HOST", required=True)
     body = http_get_json(
-        "https://{}/v7/weather/3d?location={}&key={}".format(host, CITY_CODE, key))
+        "https://{}/v7/weather/3d?location={}&key={}".format(host, city_code, key))
     if body.get("code") != "200":
-        print("[错误] 和风天气接口返回: " + json.dumps(body, ensure_ascii=False))
-        sys.exit(1)
+        print("[错误] {} 和风天气接口返回: {}".format(
+            city_name, json.dumps(body, ensure_ascii=False)))
+        return None
     today = body["daily"][0]
     return {
-        "city": CITY_NAME,
+        "city": city_name,
         "date": today["fxDate"],
         "text_day": today["textDay"],      # 白天天气现象,如"阵雨"
         "text_night": today["textNight"],  # 夜间天气现象
@@ -145,21 +164,39 @@ def push_wechat(title, content):
 
 
 def main():
-    weather = fetch_weather()
-    print("天气: {} {}日 白天{} 夜间{} {}~{}℃".format(
-        weather["city"], weather["date"], weather["text_day"],
-        weather["text_night"], weather["temp_min"], weather["temp_max"]))
+    city_list = os.environ.get("CITY_LIST", "").strip()
+    if not city_list:
+        # 兼容旧的单城市配置(CITY_NAME/CITY_CODE),都没有则用默认四城
+        name = os.environ.get("CITY_NAME", "")
+        code = os.environ.get("CITY_CODE", "")
+        city_list = "{}:{}".format(name, code) if (name and code) else DEFAULT_CITY_LIST
+    cities = parse_cities(city_list)
+    print("监控城市: " + ", ".join("{}[{}]".format(n, c) for n, c in cities))
 
-    is_raining, message = ask_deepseek(weather)
-    print("AI 判断: is_raining={}, message={}".format(is_raining, message))
+    rained_any = False
+    for city_name, city_code in cities:
+        weather = fetch_weather(city_code, city_name)
+        if weather is None:
+            continue
+        print("天气: {} {}日 白天{} 夜间{} {}~{}℃".format(
+            weather["city"], weather["date"], weather["text_day"],
+            weather["text_night"], weather["temp_min"], weather["temp_max"]))
 
-    if not (is_raining and message):
-        print("今天不下雨,不推送,程序结束")
-        return
+        is_raining, message = ask_deepseek(weather)
+        print("AI 判断({}): is_raining={}, message={}".format(
+            city_name, is_raining, message))
 
-    title = "{}今日下雨提醒".format(CITY_NAME)
-    push_wechat(title, message)
-    print("推送完成")
+        if not (is_raining and message):
+            print("{} 今天不下雨,不推送".format(city_name))
+            continue
+
+        title = "{}今日下雨提醒".format(city_name)
+        push_wechat(title, message)
+        rained_any = True
+        print("{} 推送完成".format(city_name))
+
+    if not rained_any:
+        print("所有城市均不下雨,不推送,程序结束")
 
 
 if __name__ == "__main__":
