@@ -1,26 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-多城市下雨自动提醒(云端版)
+成都各区下雨自动提醒(云端版)
 ============================================
 流程:
-  1. 和风天气 API 获取各城市今日预报(免费)
-  2. DeepSeek 判断每个城市今天是否下雨,并生成提醒消息
-  3. 下雨才推送:通过 Server酱 / PushPlus 发到微信
-  4. 不下雨的城市静默跳过
+  1. 和风天气 API 获取成都各区域今日预报(免费)
+  2. 规则判断各区今天是否下雨(天气现象含雨/雷/雪等)
+  3. 有区域下雨才推送:汇总一条消息发到微信(PushPlus / Server酱)
+  4. 全区不下雨则静默结束(不推送)
 
-部署方式:GitHub 仓库 + GitHub Actions 定时任务(每天 12:00 北京时间自动运行),
+部署方式:GitHub 仓库 + GitHub Actions 定时任务(每天 05:00 / 11:00 北京时间自动运行),
 无需本地电脑开机,无需服务器。
 
 配置(环境变量,由 GitHub Secrets 提供):
   QWEATHER_KEY      和风天气 API Key(必填)
   QWEATHER_HOST     和风天气 API Host(必填,如 nx33jrjumt.re.qweatherapi.com)
-  CITY_LIST         城市列表(可选,默认成都+杭州+东莞+广州)
-                    格式:城市名:城市代码,多个城市用英文逗号分隔
-                    例:成都:101270101,杭州:101210101,东莞:101281601,广州:101280101
-  DEEPSEEK_API_KEY  DeepSeek API Key(必填)
+  AREA_LIST         区域列表(可选,默认成都主城六区)
+                    格式:区域名:区域代码,多个用英文逗号分隔
+                    例:成华区:101270120,双流区:101270106
+  DEEPSEEK_API_KEY  DeepSeek API Key(必填,用于生成提醒文案)
   DEEPSEEK_MODEL    DeepSeek 模型(默认 deepseek-v4-flash)
   PUSH_CHANNEL      推送渠道:pushplus(默认)或 serverchan
   PUSHPLUS_TOKEN    PushPlus token(pushplus 渠道必填)
+  PUSHPLUS_TOPIC    PushPlus 一对多群组编码(可选,填了则群组内所有成员都能收到)
   SERVERCHAN_KEY    Server酱 SendKey(serverchan 渠道必填)
 
 本地测试:
@@ -34,7 +35,9 @@ import sys
 import urllib.parse
 import urllib.request
 
-DEFAULT_CITY_LIST = "成都:101270101,杭州:101210101,东莞:101281601,广州:101280101"
+DEFAULT_AREA_LIST = "成华区:101270120,双流区:101270106,锦江区:101270116,武侯区:101270117,青羊区:101270118,金牛区:101270119"
+
+RAIN_KEYWORDS = ("雨", "雷", "雪", "冰雹", "冻雨")
 
 
 def env(name, required=False):
@@ -45,22 +48,22 @@ def env(name, required=False):
     return val
 
 
-def parse_cities(text):
-    """解析城市列表:'成都:101270101,杭州:101210101' -> [('成都','101270101'), ...]"""
-    cities = []
+def parse_areas(text):
+    """解析区域列表:'成华区:101270120,双流区:101270106' -> [('成华区','101270120'), ...]"""
+    areas = []
     for item in text.split(","):
         item = item.strip()
         if not item:
             continue
         if ":" in item:
             name, code = item.rsplit(":", 1)
-            cities.append((name.strip(), code.strip()))
+            areas.append((name.strip(), code.strip()))
         else:
-            cities.append((item, item))
-    if not cities:
-        print("[错误] 城市列表为空")
+            areas.append((item, item))
+    if not areas:
+        print("[错误] 区域列表为空")
         sys.exit(1)
-    return cities
+    return areas
 
 
 def http_get_json(url):
@@ -75,64 +78,77 @@ def http_get_json(url):
     return json.loads(data.decode("utf-8"))
 
 
-def fetch_weather(city_code, city_name):
-    """和风天气:取今天(3天预报第1天)的天气现象和温度,失败返回 None"""
+def fetch_3d(area_code):
+    """3天预报:今天白天/夜间天气现象、温度、湿度,失败返回 None"""
     key = env("QWEATHER_KEY", required=True)
     host = env("QWEATHER_HOST", required=True)
     body = http_get_json(
-        "https://{}/v7/weather/3d?location={}&key={}".format(host, city_code, key))
+        "https://{}/v7/weather/3d?location={}&key={}".format(host, area_code, key))
     if body.get("code") != "200":
-        print("[错误] {} 和风天气接口返回: {}".format(
-            city_name, json.dumps(body, ensure_ascii=False)))
+        print("[错误] 3d 接口返回: " + json.dumps(body, ensure_ascii=False)[:200])
         return None
     today = body["daily"][0]
     return {
-        "city": city_name,
         "date": today["fxDate"],
         "text_day": today["textDay"],      # 白天天气现象,如"阵雨"
         "text_night": today["textNight"],  # 夜间天气现象
         "temp_min": today["tempMin"],
         "temp_max": today["tempMax"],
+        "humidity": today.get("humidity", "-"),   # 相对湿度%
     }
 
 
-def ask_deepseek(weather):
-    """DeepSeek 判断是否下雨并生成提醒消息,返回 (is_raining, message)"""
+def fetch_now(area_code):
+    """实时天气:当前体感温度,失败返回 None"""
+    key = env("QWEATHER_KEY", required=True)
+    host = env("QWEATHER_HOST", required=True)
+    body = http_get_json(
+        "https://{}/v7/weather/now?location={}&key={}".format(host, area_code, key))
+    if body.get("code") != "200":
+        return None
+    now = body.get("now", {})
+    return {"feels_like": now.get("feelsLike", "-"), "text_now": now.get("text", "")}
+
+
+def should_alert(info):
+    """规则判断该区域今天是否可能下雨(只看天气现象,准确可靠)"""
+    text = info["text_day"] + info["text_night"]
+    if any(k in text for k in RAIN_KEYWORDS):
+        return True
+    # 保守补充:湿度极高(>=95%)且阴/多云,可能随时下雨
+    if info["humidity"] not in ("-", ""):
+        try:
+            if float(info["humidity"]) >= 95 and ("阴" in text or "多云" in text):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def gen_message(area_name, info):
+    """DeepSeek 生成提醒文案(仅下雨的区域调用)"""
     key = env("DEEPSEEK_API_KEY", required=True)
     model = os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-flash")
     from openai import OpenAI
     client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
     system = (
-        "你是天气播报助手。根据用户提供的城市天气预报,判断今天该城市是否可能下雨。\n"
-        "只输出一个 JSON 对象,不要输出任何其他文字,格式为:\n"
-        '{"is_raining": true或false, "message": "..."}\n'
-        "其中:is_raining 为是否下雨的判断;"
-        "如果下雨,message 给出一条简短自然的提醒(30-80字,包含天气现象、温度、建议带伞等,语气亲切);"
-        "如果不下雨,message 为空字符串。"
+        "你是天气播报助手。根据提供的某区域天气预报,给出一条简短自然的提醒消息。\n"
+        "要求:30-60字,包含天气现象、气温和实用建议(如带伞/防雨防滑/补水等),语气亲切口语化。\n"
+        "直接输出提醒内容本身,不要输出任何其他文字,不要加引号和前缀。"
     )
     user = (
-        f"城市:{weather['city']},日期:{weather['date']}\n"
-        f"白天天气:{weather['text_day']},夜间天气:{weather['text_night']}\n"
-        f"气温:{weather['temp_min']}℃ ~ {weather['temp_max']}℃\n"
-        "请判断今天该城市是否下雨。"
-    )
+        "区域:{}\n日期:{}\n白天天气:{},夜间天气:{}\n"
+        "气温:{}℃ ~ {}℃\n相对湿度:{}%\n当前体感温度:{}℃\n"
+        "请生成提醒消息。".format(
+            area_name, info["date"], info["text_day"], info["text_night"],
+            info["temp_min"], info["temp_max"], info["humidity"],
+            info["feels_like"]))
     resp = client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        temperature=0.3,
+        temperature=0.7,
     )
-    text = resp.choices[0].message.content
-    try:
-        m = re.search(r"\{.*\}", text, re.S)
-        data = json.loads(m.group(0))
-        is_raining = bool(data.get("is_raining"))
-        message = str(data.get("message", "")).strip()
-    except Exception:
-        # 兜底:按关键词判断
-        weather_text = weather["text_day"] + weather["text_night"]
-        is_raining = any(k in weather_text for k in ("雨", "雷", "雪", "冰雹"))
-        message = ""
-    return is_raining, message
+    return resp.choices[0].message.content.strip()
 
 
 def push_wechat(title, content):
@@ -141,20 +157,21 @@ def push_wechat(title, content):
     if channel == "serverchan":
         sendkey = env("SERVERCHAN_KEY", required=True)
         url = "https://sctapi.ftqq.com/{}.send?title={}&desp={}".format(
-            sendkey,
-            urllib.parse.quote(title),
-            urllib.parse.quote(content),
-        )
+            sendkey, urllib.parse.quote(title), urllib.parse.quote(content))
         with urllib.request.urlopen(url, timeout=15) as resp:
             result = json.loads(resp.read().decode("utf-8"))
         print("Server酱 推送结果: " + json.dumps(result, ensure_ascii=False))
         if result.get("code") != 0:
             sys.exit(1)
-    else:                                    # pushplus(默认)
+    else:  # pushplus(默认)
         token = env("PUSHPLUS_TOKEN", required=True)
-        body = json.dumps({"token": token, "title": title, "content": content}).encode("utf-8")
+        body = {"token": token, "title": title, "content": content}
+        topic = env("PUSHPLUS_TOPIC")   # 一对多群组编码,可选
+        if topic:
+            body["topic"] = topic
         req = urllib.request.Request(
-            "https://www.pushplus.plus/send", data=body,
+            "https://www.pushplus.plus/send",
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             result = json.loads(resp.read().decode("utf-8"))
@@ -163,40 +180,69 @@ def push_wechat(title, content):
             sys.exit(1)
 
 
+def build_summary(rain_areas, date):
+    """生成汇总推送内容(上下午分段 + 湿度 + 体感)"""
+    lines = ["【成都 · {}】".format(date), "今天以下区域可能下雨:", ""]
+    for a in rain_areas:
+        lines.append(
+            "🌧 {} 白天{}/夜间{} {}~{}℃ 湿度{}% 体感{}℃".format(
+                a["name"], a["text_day"], a["text_night"],
+                a["temp_min"], a["temp_max"], a["humidity"], a["feels_like"]))
+    lines.append("")
+    lines.extend(a["message"] for a in rain_areas)
+    return "\n".join(lines)
+
+
 def main():
-    city_list = os.environ.get("CITY_LIST", "").strip()
-    if not city_list:
-        # 兼容旧的单城市配置(CITY_NAME/CITY_CODE),都没有则用默认四城
-        name = os.environ.get("CITY_NAME", "")
-        code = os.environ.get("CITY_CODE", "")
-        city_list = "{}:{}".format(name, code) if (name and code) else DEFAULT_CITY_LIST
-    cities = parse_cities(city_list)
-    print("监控城市: " + ", ".join("{}[{}]".format(n, c) for n, c in cities))
+    area_list = os.environ.get("AREA_LIST", "").strip()
+    if not area_list:
+        # 兼容旧的 CITY_LIST/CITY_NAME/CITY_CODE 配置,都没有则默认成都六区
+        legacy = os.environ.get("CITY_LIST", "").strip()
+        if legacy:
+            area_list = legacy
+        else:
+            name = os.environ.get("CITY_NAME", "")
+            code = os.environ.get("CITY_CODE", "")
+            area_list = "{}:{}".format(name, code) if (name and code) else DEFAULT_AREA_LIST
+    areas = parse_areas(area_list)
+    print("监控区域: " + ", ".join("{}[{}]".format(n, c) for n, c in areas))
 
-    rained_any = False
-    for city_name, city_code in cities:
-        weather = fetch_weather(city_code, city_name)
-        if weather is None:
+    rain_areas = []
+    for area_name, area_code in areas:
+        d3 = fetch_3d(area_code)
+        if d3 is None:
             continue
-        print("天气: {} {}日 白天{} 夜间{} {}~{}℃".format(
-            weather["city"], weather["date"], weather["text_day"],
-            weather["text_night"], weather["temp_min"], weather["temp_max"]))
+        now = fetch_now(area_code) or {"feels_like": "-", "text_now": ""}
+        info = dict(d3, feels_like=now["feels_like"], text_now=now["text_now"])
+        print("天气({}): {}日 白天{} 夜间{} {}~{}℃ 湿度{}% 体感{}℃".format(
+            area_name, info["date"], info["text_day"], info["text_night"],
+            info["temp_min"], info["temp_max"], info["humidity"], info["feels_like"]))
 
-        is_raining, message = ask_deepseek(weather)
-        print("AI 判断({}): is_raining={}, message={}".format(
-            city_name, is_raining, message))
-
-        if not (is_raining and message):
-            print("{} 今天不下雨,不推送".format(city_name))
+        if not should_alert(info):
+            print("{} 今天不下雨".format(area_name))
             continue
+        message = gen_message(area_name, info)
+        print("{} 可能下雨,文案: {}".format(area_name, message))
+        rain_areas.append({
+            "name": area_name, "date": d3["date"],
+            "text_day": info["text_day"], "text_night": info["text_night"],
+            "temp_min": info["temp_min"], "temp_max": info["temp_max"],
+            "humidity": info["humidity"], "feels_like": info["feels_like"],
+            "message": message,
+        })
 
-        title = "{}今日下雨提醒".format(city_name)
-        push_wechat(title, message)
-        rained_any = True
-        print("{} 推送完成".format(city_name))
+    if not rain_areas:
+        print("所有区域均不下雨,不推送,程序结束")
+        return
 
-    if not rained_any:
-        print("所有城市均不下雨,不推送,程序结束")
+    date = rain_areas[0]["date"]
+    title = "成都今日下雨提醒({}个区)".format(len(rain_areas))
+    content = build_summary(rain_areas, date)
+    print("---- 推送内容预览 ----")
+    print(content)
+    print("----------------------")
+    push_wechat(title, content)
+    print("推送完成")
 
 
 if __name__ == "__main__":
