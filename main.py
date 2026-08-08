@@ -23,6 +23,7 @@
   PUSHPLUS_TOKEN    PushPlus token(pushplus 渠道必填)
   PUSHPLUS_TOPIC    PushPlus 一对多群组编码(可选,填了则群组内所有成员都能收到)
   SERVERCHAN_KEY    Server酱 SendKey(serverchan 渠道必填)
+  TEST_PUSH         测试模式:填 true 时,即使全区不下雨也会强制推送一条测试消息(用于验证推送链路)
 
 本地测试:
   set QWEATHER_KEY=xxx && set DEEPSEEK_API_KEY=xxx && python main.py
@@ -193,6 +194,23 @@ def build_summary(rain_areas, date):
     return "\n".join(lines)
 
 
+def build_test_summary(areas_info, date):
+    """测试模式: 全区不下雨时强制发送的测试消息(验证推送链路)"""
+    lines = [
+        "【成都 · {}】系统测试".format(date),
+        "今天各区预报无雨,本条为测试消息,收到即证明推送链路正常。",
+        "",
+    ]
+    for a in areas_info:
+        lines.append(
+            "{}: 白天{}/夜间{} {}~{}℃ 湿度{}% 体感{}℃".format(
+                a["name"], a["text_day"], a["text_night"],
+                a["temp_min"], a["temp_max"], a["humidity"], a["feels_like"]))
+    lines.append("")
+    lines.append("(收到此消息 = 你的微信已接入成功,无需回复)")
+    return "\n".join(lines)
+
+
 def main():
     area_list = os.environ.get("AREA_LIST", "").strip()
     if not area_list:
@@ -207,7 +225,12 @@ def main():
     areas = parse_areas(area_list)
     print("监控区域: " + ", ".join("{}[{}]".format(n, c) for n, c in areas))
 
-    rain_areas = []
+    test_push = os.environ.get("TEST_PUSH", "").strip().lower() in ("1", "true", "yes", "on")
+    if test_push:
+        print(">>> 测试模式开启: 本次运行将强制发送测试消息")
+
+    all_areas = []   # 所有区的完整信息(测试消息用)
+    rain_areas = []  # 下雨的区(正常推送用)
     for area_name, area_code in areas:
         d3 = fetch_3d(area_code)
         if d3 is None:
@@ -218,31 +241,44 @@ def main():
             area_name, info["date"], info["text_day"], info["text_night"],
             info["temp_min"], info["temp_max"], info["humidity"], info["feels_like"]))
 
+        item = {
+            "name": area_name, "date": d3["date"],
+            "text_day": info["text_day"], "text_night": info["text_night"],
+            "temp_min": info["temp_min"], "temp_max": info["temp_max"],
+            "humidity": info["humidity"], "feels_like": info["feels_like"],
+        }
+        all_areas.append(item)
+
         if not should_alert(info):
             print("{} 今天不下雨".format(area_name))
             continue
         message = gen_message(area_name, info)
         print("{} 可能下雨,文案: {}".format(area_name, message))
-        rain_areas.append({
-            "name": area_name, "date": d3["date"],
-            "text_day": info["text_day"], "text_night": info["text_night"],
-            "temp_min": info["temp_min"], "temp_max": info["temp_max"],
-            "humidity": info["humidity"], "feels_like": info["feels_like"],
-            "message": message,
-        })
+        rain_areas.append(dict(item, message=message))
 
-    if not rain_areas:
-        print("所有区域均不下雨,不推送,程序结束")
+    if rain_areas:
+        date = rain_areas[0]["date"]
+        title = "成都今日下雨提醒({}个区)".format(len(rain_areas))
+        content = build_summary(rain_areas, date)
+        print("---- 推送内容预览 ----")
+        print(content)
+        print("----------------------")
+        push_wechat(title, content)
+        print("推送完成")
         return
 
-    date = rain_areas[0]["date"]
-    title = "成都今日下雨提醒({}个区)".format(len(rain_areas))
-    content = build_summary(rain_areas, date)
-    print("---- 推送内容预览 ----")
-    print(content)
-    print("----------------------")
-    push_wechat(title, content)
-    print("推送完成")
+    # 全区不下雨
+    if test_push and all_areas:
+        date = all_areas[0]["date"]
+        content = build_test_summary(all_areas, date)
+        print("---- 测试消息预览 ----")
+        print(content)
+        print("----------------------")
+        push_wechat("成都下雨提醒 · 测试消息", content)
+        print("测试模式: 已强制发送测试消息")
+        return
+
+    print("所有区域均不下雨,不推送,程序结束")
 
 
 if __name__ == "__main__":
