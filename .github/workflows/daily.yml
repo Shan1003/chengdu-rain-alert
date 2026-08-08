@@ -2,8 +2,10 @@ name: 成都下雨提醒
 
 on:
   schedule:
-    # 每天 04:00 UTC = 北京时间 12:00
-    - cron: '0 4 * * *'
+    # 每天 05:00 北京时间 = 21:00 UTC(前一天)
+    - cron: '0 21 * * *'
+    # 每天 11:00 北京时间 = 03:00 UTC
+    - cron: '0 3 * * *'
   workflow_dispatch:  # 支持在 Actions 页面手动运行,便于测试
 
 jobs:
@@ -27,4 +29,5 @@ jobs:
           PUSH_CHANNEL: ${{ secrets.PUSH_CHANNEL }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
         run: python main.py
