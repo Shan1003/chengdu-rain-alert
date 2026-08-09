@@ -126,24 +126,22 @@ def should_alert(info):
     return False
 
 
-def gen_message(area_name, info):
-    """DeepSeek 生成提醒文案(仅下雨的区域调用)"""
+def gen_summary(rain_areas):
+    """DeepSeek 生成整体一句话总结(所有下雨区域合并,只调用一次)"""
     key = env("DEEPSEEK_API_KEY", required=True)
     model = os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-flash")
     from openai import OpenAI
     client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
+    areas_desc = "、".join(
+        "{}(白天{}/夜间{} {}~{}℃)".format(
+            a["name"], a["text_day"], a["text_night"],
+            a["temp_min"], a["temp_max"]) for a in rain_areas)
     system = (
-        "你是天气播报助手。根据提供的某区域天气预报,给出一条简短自然的提醒消息。\n"
-        "要求:30-60字,包含天气现象、气温和实用建议(如带伞/防雨防滑/补水等),语气亲切口语化。\n"
-        "直接输出提醒内容本身,不要输出任何其他文字,不要加引号和前缀。"
+        "你是天气播报助手。根据提供的成都各区域天气预报,用**一句话**生成整体提醒消息。\n"
+        "要求:50-90字,先一句话列出所有下雨区域名,再说明天气要点和实用建议(带伞/防暑/防滑等),语气亲切自然。\n"
+        "直接输出总结内容本身,不要分条列举,不要输出任何其他文字,不要加引号。"
     )
-    user = (
-        "区域:{}\n日期:{}\n白天天气:{},夜间天气:{}\n"
-        "气温:{}℃ ~ {}℃\n相对湿度:{}%\n当前体感温度:{}℃\n"
-        "请生成提醒消息。".format(
-            area_name, info["date"], info["text_day"], info["text_night"],
-            info["temp_min"], info["temp_max"], info["humidity"],
-            info["feels_like"]))
+    user = "今天预报有雨的区域:\n{}\n请生成一句话总结提醒。".format(areas_desc)
     resp = client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -181,8 +179,8 @@ def push_wechat(title, content):
             sys.exit(1)
 
 
-def build_summary(rain_areas, date):
-    """生成汇总推送内容(上下午分段 + 湿度 + 体感)"""
+def build_summary(rain_areas, date, summary):
+    """生成汇总推送内容(区域列表 + 一句话总结)"""
     lines = ["【成都 · {}】".format(date), "今天以下区域可能下雨:", ""]
     for a in rain_areas:
         lines.append(
@@ -190,7 +188,7 @@ def build_summary(rain_areas, date):
                 a["name"], a["text_day"], a["text_night"],
                 a["temp_min"], a["temp_max"], a["humidity"], a["feels_like"]))
     lines.append("")
-    lines.extend(a["message"] for a in rain_areas)
+    lines.append(summary)
     return "\n".join(lines)
 
 
@@ -252,14 +250,15 @@ def main():
         if not should_alert(info):
             print("{} 今天不下雨".format(area_name))
             continue
-        message = gen_message(area_name, info)
-        print("{} 可能下雨,文案: {}".format(area_name, message))
-        rain_areas.append(dict(item, message=message))
+        print("{} 可能下雨".format(area_name))
+        rain_areas.append(item)
 
     if rain_areas:
         date = rain_areas[0]["date"]
         title = "成都今日下雨提醒({}个区)".format(len(rain_areas))
-        content = build_summary(rain_areas, date)
+        summary = gen_summary(rain_areas)
+        print("AI 一句话总结: " + summary)
+        content = build_summary(rain_areas, date, summary)
         print("---- 推送内容预览 ----")
         print(content)
         print("----------------------")
